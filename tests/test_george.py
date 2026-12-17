@@ -236,5 +236,51 @@ class GeorgeTests(unittest.TestCase):
         self.assertEqual(s.data['budget_notice'], '2026-11:1000')
 
 
+    def test_checkpoint_retry_does_not_overwrite_other_memory(self):
+        from urllib.error import HTTPError
+        with patch.dict(os.environ, {'TELEGRAM_BOT_TOKEN': 'test-token',
+                'GITHUB_REPOSITORY': 'example/george', 'GH_STATE_TOKEN': 'fake'}):
+            with patch.object(g, 'api', return_value={'sha': 'before', 'content':
+                    g.base64.b64encode(g.Fernet(g.base64.urlsafe_b64encode(
+                        g.hashlib.sha256(b'test-token').digest())).encrypt(b'{}')).decode()}):
+                store = g.Store()
+        with patch.object(g.urllib.request, 'urlopen', side_effect=HTTPError(
+                'https://example.com', 409, 'conflict', {}, None)) as put, \
+                patch.object(g, 'api', return_value={'sha': 'other'}), patch.object(g.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'refusing overwrite'):
+                store.save()
+        self.assertEqual(put.call_count, 1)
+
+    def test_checkpoint_ambiguous_success_is_not_repeated(self):
+        from urllib.error import HTTPError
+        store = g.Store.__new__(g.Store)
+        store.cipher = g.Fernet(g.Fernet.generate_key())
+        store.data, store.sha, store.url, store.headers = {}, 'before', 'https://example.com/state', {}
+        observed = {}
+        def put(request, timeout):
+            encrypted = g.base64.b64decode(g.json.loads(request.data)['content'])
+            observed['sha'] = g.hashlib.sha1(b'blob ' + str(len(encrypted)).encode() + b'\0' + encrypted).hexdigest()
+            raise HTTPError(store.url, 502, 'bad gateway', {}, None)
+        with patch.object(g.urllib.request, 'urlopen', side_effect=put) as request, \
+                patch.object(g, 'api', side_effect=lambda *a, **k: observed), patch.object(g.time, 'sleep'):
+            store.save()
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(store.sha, observed['sha'])
+
+    def test_malformed_model_decision_reserves_and_retries_once(self):
+        s = Memory()
+        valid = {'action': 'rest', 'stop_reason': 'chosen_rest', 'url': '', 'notes': 'Test',
+                 'decision_summary': 'Rest.', 'message': '', 'approval_request': '', 'next_wake_hours': 2}
+        invalid = {'status': 'completed', 'output': []}
+        good = {'status': 'completed', 'output': [{'content': [{'type': 'output_text',
+                    'text': g.json.dumps(valid)}]}]}
+        with patch.dict(os.environ, {'OPENAI_API_KEY': 'fake'}), patch.object(g, 'api', side_effect=[invalid, good]) as api:
+            g.awaken(s, True)
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(s.data['ledger'][g.month()], 10)
+        self.assertFalse(s.data['last_session']['steps'][0]['accepted'])
+        self.assertTrue(s.data['last_session']['steps'][1]['accepted'])
+
+
 if __name__ == '__main__':
     unittest.main()

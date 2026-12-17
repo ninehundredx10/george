@@ -14,6 +14,7 @@ import ssl
 import sys
 import time
 import urllib.parse
+from urllib.error import HTTPError, URLError
 import urllib.request
 from cryptography.fernet import Fernet
 
@@ -96,13 +97,15 @@ def api(url, data=None, headers=None):
     request = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
         headers={'Content-Type': 'application/json', **(headers or {})})
     # Intentionally no retries: uncertain paid requests remain charged to the ledger.
-    from urllib.error import HTTPError
+    host = urllib.parse.urlsplit(url).hostname
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.load(response)
+    except json.JSONDecodeError:
+        print('Invalid JSON response from ' + host)
+        raise
     except HTTPError as exc:
-        host = urllib.parse.urlsplit(url).hostname
-        if host in ('api.openai.com', 'api.telegram.org'):
+        if host in ('api.openai.com', 'api.telegram.org', 'api.github.com'):
             print('Service error: ' + host + ' HTTP ' + str(exc.code))
             if host == 'api.openai.com':
                 try:
@@ -146,8 +149,41 @@ class Store:
             body['sha'] = self.sha
         request = urllib.request.Request(self.url, data=json.dumps(body).encode(),
             headers={'Content-Type': 'application/json', **self.headers}, method='PUT')
-        with urllib.request.urlopen(request, timeout=45) as response:
-            self.sha = json.load(response)['content']['sha']
+        # Retry only a checkpoint (never a paid API request). After an ambiguous
+        # write, verify remote state before repeating the same encrypted payload.
+        expected = hashlib.sha1(b'blob ' + str(len(encrypted)).encode() + b'\0' + encrypted).hexdigest()
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=45) as response:
+                    received = json.load(response)['content']['sha']
+                if received != expected:
+                    raise RuntimeError('Unexpected checkpoint SHA')
+                self.sha = received
+                return
+            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+                if isinstance(exc, HTTPError):
+                    print('GitHub checkpoint HTTP ' + str(exc.code))
+                    if exc.code not in (409, 429, 500, 502, 503, 504):
+                        raise
+                else:
+                    print('GitHub checkpoint ' + type(exc).__name__)
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** (attempt + 1))
+                try:
+                    current = api(self.url, headers=self.headers)['sha']
+                except HTTPError as read_error:
+                    if read_error.code != 404 or self.sha is not None:
+                        raise
+                    current = None
+                if current == expected:
+                    self.sha = expected
+                    print('GitHub checkpoint confirmed after ambiguous response.')
+                    return
+                if current != self.sha:
+                    raise RuntimeError('Checkpoint conflict: remote memory changed; refusing overwrite')
+                print('Retrying unchanged GitHub checkpoint.')
+
 
 
 def telegram(method, body):
@@ -308,6 +344,10 @@ def read_web(url):
     return 'Too many redirects.'
 
 
+class ModelOutputError(ValueError):
+    """A completed model response did not contain usable decision JSON."""
+
+
 def think(store, context):
     live = context.get('runtime', {})
     instructions = SYSTEM + '\nLIVE RUNTIME FACTS FOR THIS RESPONSE (override historical text):\n' + json.dumps(live)
@@ -339,7 +379,13 @@ def think(store, context):
         raise RuntimeError('Incomplete model response')
     text = ''.join(c.get('text', '') for item in result.get('output', [])
                    for c in item.get('content', []) if c.get('type') == 'output_text')
-    obj = json.loads(text)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        print('OpenAI completed without valid decision JSON.')
+        raise ModelOutputError('Invalid model decision JSON') from None
+    if not isinstance(obj, dict):
+        raise ModelOutputError('Model decision is not an object')
     if obj.get('action') not in ('read', 'think', 'rest'):
         raise ValueError('Invalid action')
     for key in ('notes', 'message', 'approval_request', 'url', 'decision_summary'):
@@ -369,6 +415,7 @@ def awaken(store, force=False):
     web = ''
     feedback = ''
     incoming_this_session = s['inbox'][-5:]
+    invalid_outputs = 0
     for step in range(MAX_CALLS):
         affordable = (cap_cents() - s['ledger'].get(month(), 0)) // RESERVATION_CENTS
         calls_after = max(0, min(MAX_CALLS - step, affordable) - 1)
@@ -379,10 +426,23 @@ def awaken(store, force=False):
             'monthly_reserved_cents': s['ledger'].get(month(), 0),
             'new_session': step == 0, 'historical_notes_are_not_live_session_state': True,
             'web_result_is_from_this_session': bool(web), 'correction': feedback}
-        obj = think(store, {'now_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-            'memory': s['notes'][:6000], 'conversation': s['history'][-6:],
-            'human_messages': incoming_this_session, 'web_untrusted': web[:9000],
-            'runtime': runtime})
+        try:
+            obj = think(store, {'now_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                'memory': s['notes'][:6000], 'conversation': s['history'][-6:],
+                'human_messages': incoming_this_session, 'web_untrusted': web[:9000],
+                'runtime': runtime})
+        except ModelOutputError:
+            invalid_outputs += 1
+            feedback = 'Previous response did not contain valid decision JSON. Return the required JSON object.'
+            s['last_session']['steps'].append({'accepted': False, 'call_number': step + 1,
+                                               'runtime_error': 'invalid_model_json'})
+            store.save()
+            if calls_after and invalid_outputs == 1:
+                print('Retrying malformed decision once within the reserved session budget.')
+                continue
+            s['last_session']['end_reason'] = 'invalid_model_json'
+            store.save()
+            raise
         if obj is None:
             notice_key = month() + ':' + str(cap_cents())
             if s.get('budget_notice') != notice_key:
