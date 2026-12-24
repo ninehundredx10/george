@@ -282,5 +282,38 @@ class GeorgeTests(unittest.TestCase):
         self.assertTrue(s.data['last_session']['steps'][1]['accepted'])
 
 
+    def test_safe_read_and_poll_retry_transient_failure(self):
+        for url, data in (('https://api.github.com/repos/example/george/contents/state.enc', None),
+                          ('https://api.telegram.org/botSECRET/getUpdates', {'offset': 5})):
+            with patch.object(g, '_api_once', side_effect=[g.URLError('secret'), {'ok': True}]) as request, \
+                    patch.object(g.time, 'sleep'), patch('builtins.print') as log:
+                self.assertEqual(g.api(url, data), {'ok': True})
+                self.assertEqual(request.call_count, 2)
+                self.assertNotIn('SECRET', str(log.call_args_list))
+                self.assertNotIn('secret', str(log.call_args_list))
+
+    def test_paid_and_telegram_send_never_retry(self):
+        for url in ('https://api.openai.com/v1/responses', 'https://api.telegram.org/botSECRET/sendMessage'):
+            with patch.object(g, '_api_once', side_effect=g.URLError('uncertain')) as request, \
+                    patch.object(g.time, 'sleep') as sleep:
+                with self.assertRaises(g.URLError):
+                    g.api(url, {})
+                self.assertEqual(request.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_safe_read_does_not_retry_permanent_http_error(self):
+        error = g.HTTPError('https://api.github.com', 401, 'unauthorized', {}, None)
+        with patch.object(g, '_api_once', side_effect=error) as request, patch.object(g.time, 'sleep'):
+            with self.assertRaises(g.HTTPError):
+                g.api('https://api.github.com/repos/example/george')
+            self.assertEqual(request.call_count, 1)
+
+    def test_safe_read_retry_is_bounded(self):
+        with patch.object(g, '_api_once', side_effect=g.URLError('offline')) as request, patch.object(g.time, 'sleep'):
+            with self.assertRaises(g.URLError):
+                g.api('https://api.github.com/repos/example/george')
+            self.assertEqual(request.call_count, 3)
+
+
 if __name__ == '__main__':
     unittest.main()
