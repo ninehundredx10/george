@@ -94,9 +94,31 @@ def decision_error(obj, calls_after):
 
 
 def api(url, data=None, headers=None):
+    host = urllib.parse.urlsplit(url).hostname
+    # Repeating a GitHub read or the same Telegram poll is safe. Never repeat
+    # a paid model call or outgoing Telegram message after an uncertain result.
+    safe_retry = ((host == 'api.github.com' and data is None) or
+                  (host == 'api.telegram.org' and urllib.parse.urlsplit(url).path.endswith('/getUpdates')))
+    attempts = 3 if safe_retry else 1
+    for attempt in range(attempts):
+        try:
+            return _api_once(url, data, headers)
+        except (HTTPError, URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException, json.JSONDecodeError) as exc:
+            # Log only the service and exception category, not the bot-token URL.
+            print('Network/service failure: ' + host + ' ' + type(exc).__name__)
+            if isinstance(exc, HTTPError) and exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if attempt + 1 == attempts:
+                raise
+            print('Retrying safe service read/poll.')
+            time.sleep(2 ** (attempt + 1))
+
+
+def _api_once(url, data=None, headers=None):
     request = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
         headers={'Content-Type': 'application/json', **(headers or {})})
-    # Intentionally no retries: uncertain paid requests remain charged to the ledger.
+    # One request only; retry decisions belong to api().
     host = urllib.parse.urlsplit(url).hostname
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
@@ -160,7 +182,8 @@ class Store:
                     raise RuntimeError('Unexpected checkpoint SHA')
                 self.sha = received
                 return
-            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+            except (HTTPError, URLError, TimeoutError, ConnectionError,
+                    http.client.HTTPException, json.JSONDecodeError) as exc:
                 if isinstance(exc, HTTPError):
                     print('GitHub checkpoint HTTP ' + str(exc.code))
                     if exc.code not in (409, 429, 500, 502, 503, 504):
